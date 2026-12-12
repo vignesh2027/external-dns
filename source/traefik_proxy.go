@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -190,6 +191,9 @@ func NewTraefikSource(
 	kubeClient kubernetes.Interface,
 	cfg *config.Config,
 ) (Source, error) {
+	if err := validateIngressClassFilter(cfg); err != nil {
+		return nil, err
+	}
 	// Use shared informer to listen for add/update/delete of Host in the specified namespace.
 	// Set resync period to 0, to prevent processing when nothing has changed.
 	factories := informers.NewFactories(cfg.Namespaces, func(namespace string) dynamicinformer.DynamicSharedInformerFactory {
@@ -199,7 +203,10 @@ func NewTraefikSource(
 		informers.IndexSelectorWithAnnotationFilter(cfg.AnnotationFilter),
 		informers.IndexSelectorWithLabelSelector(cfg.LabelFilter),
 		informers.IndexSelectorWithAnnotationValidation(cfg.Schema.WithSource(types.TraefikProxy)),
-		informers.IndexSelectorWithConditions(annotations.IsControllerMatch[*unstructured.Unstructured]),
+		informers.IndexSelectorWithConditions(
+			annotations.IsControllerMatch[*unstructured.Unstructured],
+			traefikIngressClassMatch(cfg.IngressClassNames),
+		),
 	)
 	forResource := func(gvr schema.GroupVersionResource) *informers.Informers[kubeinformers.GenericInformer] {
 		inf := informers.Map(factories, func(_ string, factory dynamicinformer.DynamicSharedInformerFactory) kubeinformers.GenericInformer {
@@ -241,6 +248,26 @@ func NewTraefikSource(
 		unstructuredConverter:    uc,
 		targetFrom:               targetFromResolver(ctx, cfg),
 	}, nil
+}
+
+// traefikIngressClassMatch returns an index condition that keeps routes whose class is one of classNames.
+// spec.ingressClassName wins over the deprecated kubernetes.io/ingress.class annotation, as in the
+// ingress source. Reading the field from the unstructured object avoids adding it to the three route specs.
+func traefikIngressClassMatch(classNames []string) func(*unstructured.Unstructured) bool {
+	return func(route *unstructured.Unstructured) bool {
+		if len(classNames) == 0 {
+			return true
+		}
+		class, _, _ := unstructured.NestedString(route.Object, "spec", "ingressClassName")
+		if class == "" {
+			class = route.GetAnnotations()[IngressClassAnnotationKey]
+		}
+		if slices.Contains(classNames, class) {
+			return true
+		}
+		log.Debugf("Discarding traefik route %s/%s because it does not match required ingress classes %v", route.GetNamespace(), route.GetName(), classNames)
+		return false
+	}
 }
 
 func (ts *traefikSource) Endpoints(ctx context.Context) ([]*endpoint.Endpoint, error) {

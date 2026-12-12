@@ -89,12 +89,16 @@ And the arguments for `external-dns` instances should looks like
 ---
 args:
   - --source=traefik-proxy
-  - --annotation-filter="kubernetes.io/ingress.class=traefik-public"
+  - --ingress-class=traefik-public
 ---
 args:
   - --source=traefik-proxy
-  - --annotation-filter="kubernetes.io/ingress.class=traefik-private"
+  - --ingress-class=traefik-private
 ```
+
+`--ingress-class` matches `spec.ingressClassName` (Traefik 3.7 and later) and falls back to the deprecated `kubernetes.io/ingress.class` annotation when the field is empty.
+The field takes precedence if both are set.
+`--ingress-class` cannot be combined with an `--annotation-filter` on `kubernetes.io/ingress.class`.
 
 ## Cleanup
 

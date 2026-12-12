@@ -1140,3 +1140,141 @@ func TestTraefikIndexer(t *testing.T) {
 		})
 	}
 }
+
+// TestTraefikIngressClass verifies that --ingress-class filters IngressRoute, IngressRouteTCP and
+// IngressRouteUDP resources by spec.ingressClassName, falling back to the kubernetes.io/ingress.class annotation.
+func TestTraefikIngressClass(t *testing.T) {
+	t.Parallel()
+
+	type route struct {
+		name       string
+		specClass  string
+		annotClass string
+	}
+
+	makeRoute := func(gvr schema.GroupVersionResource, kind string, r route) *unstructured.Unstructured {
+		ann := map[string]any{
+			annotations.TargetKey:   "1.2.3.4",
+			annotations.HostnameKey: r.name + ".example.org",
+		}
+		if r.annotClass != "" {
+			ann[IngressClassAnnotationKey] = r.annotClass
+		}
+		obj := map[string]any{
+			"apiVersion": gvr.GroupVersion().String(),
+			"kind":       kind,
+			"metadata": map[string]any{
+				"name":        r.name,
+				"namespace":   defaultTraefikNamespace,
+				"annotations": ann,
+			},
+		}
+		if r.specClass != "" {
+			obj["spec"] = map[string]any{"ingressClassName": r.specClass}
+		}
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	tests := []struct {
+		name             string
+		ingressClasses   []string
+		annotationFilter string
+		routes           []route
+		expected         []string
+		expectedErr      string
+	}{
+		{
+			name:     "no ingress class configured keeps everything",
+			routes:   []route{{name: "a", specClass: "public"}, {name: "b", specClass: "private"}, {name: "c"}},
+			expected: []string{"a.example.org", "b.example.org", "c.example.org"},
+		},
+		{
+			name:           "spec.ingressClassName selects matching routes",
+			ingressClasses: []string{"public"},
+			routes:         []route{{name: "a", specClass: "public"}, {name: "b", specClass: "private"}},
+			expected:       []string{"a.example.org"},
+		},
+		{
+			name:           "annotation is used when the spec field is empty",
+			ingressClasses: []string{"public"},
+			routes:         []route{{name: "a", annotClass: "public"}, {name: "b", annotClass: "private"}},
+			expected:       []string{"a.example.org"},
+		},
+		{
+			name:           "spec.ingressClassName wins over the annotation",
+			ingressClasses: []string{"public"},
+			routes: []route{
+				{name: "a", specClass: "public", annotClass: "private"},
+				{name: "b", specClass: "private", annotClass: "public"},
+			},
+			expected: []string{"a.example.org"},
+		},
+		{
+			name:           "routes without any class are dropped",
+			ingressClasses: []string{"public"},
+			routes:         []route{{name: "a"}, {name: "b", specClass: "public"}},
+			expected:       []string{"b.example.org"},
+		},
+		{
+			name:           "multiple ingress classes",
+			ingressClasses: []string{"public", "dmz"},
+			routes: []route{
+				{name: "a", specClass: "public"},
+				{name: "b", annotClass: "dmz"},
+				{name: "c", specClass: "private"},
+			},
+			expected: []string{"a.example.org", "b.example.org"},
+		},
+		{
+			name:             "ingress class and the ingress class annotation filter are mutually exclusive",
+			ingressClasses:   []string{"public"},
+			annotationFilter: IngressClassAnnotationKey + "=public",
+			expectedErr:      "--ingress-class is mutually exclusive with the kubernetes.io/ingress.class annotation filter",
+		},
+	}
+
+	kinds := []struct {
+		gvr  schema.GroupVersionResource
+		kind string
+	}{
+		{ingressRouteGVR, "IngressRoute"},
+		{ingressRouteTCPGVR, "IngressRouteTCP"},
+		{ingressRouteUDPGVR, "IngressRouteUDP"},
+	}
+
+	for _, tt := range tests {
+		for _, k := range kinds {
+			t.Run(tt.name+"/"+k.kind, func(t *testing.T) {
+				t.Parallel()
+
+				fakeDynamicClient := fakeDynamic.NewSimpleDynamicClient(newTraefikScheme())
+				for _, r := range tt.routes {
+					_, err := fakeDynamicClient.Resource(k.gvr).Namespace(defaultTraefikNamespace).
+						Create(t.Context(), makeRoute(k.gvr, k.kind, r), metav1.CreateOptions{})
+					require.NoError(t, err)
+				}
+
+				src, err := NewTraefikSource(t.Context(), fakeDynamicClient, fakeKube.NewSimpleClientset(), &config.Config{
+					Namespaces:        []string{defaultTraefikNamespace},
+					IngressClassNames: tt.ingressClasses,
+					AnnotationFilter:  parseAnnotationFilterOrNil(tt.annotationFilter),
+					LabelFilter:       labels.Everything(),
+				})
+				if tt.expectedErr != "" {
+					require.EqualError(t, err, tt.expectedErr)
+					return
+				}
+				require.NoError(t, err)
+
+				endpoints, err := src.Endpoints(t.Context())
+				require.NoError(t, err)
+
+				var got []string
+				for _, ep := range endpoints {
+					got = append(got, ep.DNSName)
+				}
+				assert.ElementsMatch(t, tt.expected, got)
+			})
+		}
+	}
+}
